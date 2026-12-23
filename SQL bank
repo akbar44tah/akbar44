@@ -1,0 +1,47 @@
+import oracledb
+
+con = oracledb.connect(user="SYSTEM", password="12345", host="localhost", port=1522, sid="orcl1")
+
+OBJECTS = [
+    """CREATE TABLE bank_users (
+        username VARCHAR2(30) PRIMARY KEY,
+        pass_hash VARCHAR2(64) NOT NULL)""",
+    """CREATE TABLE bank_customers (
+        customer_id NUMBER PRIMARY KEY,
+        full_name NVARCHAR2(100) NOT NULL,
+        fin VARCHAR2(7) NOT NULL UNIQUE,
+        phone VARCHAR2(20),
+        address NVARCHAR2(200),
+        created_at DATE DEFAULT SYSDATE)""",
+    """CREATE TABLE bank_accounts (
+        account_no NUMBER PRIMARY KEY,
+        customer_id NUMBER NOT NULL REFERENCES bank_customers(customer_id),
+        acc_type NVARCHAR2(20) NOT NULL,
+        balance NUMBER(14,2) DEFAULT 0 NOT NULL CHECK (balance >= 0),
+        status VARCHAR2(10) DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','CLOSED')),
+        opened_at DATE DEFAULT SYSDATE)""",
+    """CREATE TABLE bank_transactions (
+        tx_id NUMBER PRIMARY KEY,
+        account_no NUMBER NOT NULL REFERENCES bank_accounts(account_no),
+        tx_type NVARCHAR2(30) NOT NULL,
+        amount NUMBER(14,2) NOT NULL CHECK (amount > 0),
+        tx_date DATE DEFAULT SYSDATE)""",
+    "CREATE SEQUENCE bank_cust_seq START WITH 1",
+    "CREATE SEQUENCE bank_acc_seq START WITH 100001",
+    "CREATE SEQUENCE bank_tx_seq START WITH 1",
+]
+
+with con.cursor() as cur:
+    for sql in OBJECTS:
+        name = sql.split()[2]
+        try:
+            cur.execute(sql)
+            print("Yaradıldı:", name)
+        except oracledb.DatabaseError as e:
+            if "ORA-00955" in str(e):
+                print("Artıq var:", name)
+            else:
+                print("XƏTA:", name, "->", e)
+
+con.close()
+print("Bitdi.")
