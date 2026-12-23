@@ -1,0 +1,214 @@
+import hashlib
+import tkinter as tk
+from decimal import Decimal, InvalidOperation
+from tkinter import ttk, messagebox
+
+import oracledb
+
+DB = dict(user="SYSTEM", password="12345", host="localhost", port=1522, sid="orcl1")
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def query(sql, params=()):
+    with con.cursor() as cur:
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+
+def run(*steps):
+    """Bütün addımlar bir tranzaksiyadır: ya hamısı icra olunur, ya heç biri."""
+    try:
+        with con.cursor() as cur:
+            for sql, params in steps:
+                cur.execute(sql, params)
+                if cur.rowcount == 0:
+                    raise ValueError("Əməliyyat mümkün deyil: hesab/müştəri tapılmadı, "
+                                     "hesab bağlıdır və ya balans uyğun deyil.")
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+
+
+def money(text):
+    try:
+        value = Decimal(text.replace(",", "."))
+    except InvalidOperation:
+        raise ValueError("Məbləği rəqəmlə yazın.")
+    if not value.is_finite() or value <= 0 or value != round(value, 2):
+        raise ValueError("Məbləğ müsbət olmalı və ən çox 2 onluq rəqəmi olmalıdır.")
+    return value
+
+
+def balance_steps(acc, amount, kind):
+    change = -amount if kind in ("Çıxarış", "Köçürmə (gedən)") else amount
+    return [
+        ("UPDATE bank_accounts SET balance = balance + :d "
+         "WHERE account_no = :a AND status = 'ACTIVE' AND balance + :d >= 0",
+         {"d": change, "a": acc}),
+        ("INSERT INTO bank_transactions (tx_id, account_no, tx_type, amount) "
+         "VALUES (bank_tx_seq.NEXTVAL, :1, :2, :3)", (acc, kind, amount)),
+    ]
+
+
+class Page(ttk.Frame):
+    """Bir bölmə: forma, düymələr və cədvəl."""
+
+    def __init__(self, book, title, fields, columns, sql, buttons):
+        super().__init__(book, padding=10)
+        book.add(self, text=title)
+        self.sql = sql
+        form = ttk.Frame(self)
+        form.pack(fill="x")
+        self.inputs = {}
+        for i, name in enumerate(fields):
+            ttk.Label(form, text=name).grid(row=i // 3, column=i % 3 * 2, sticky="w", padx=5, pady=4)
+            box = ttk.Entry(form, width=24)
+            box.grid(row=i // 3, column=i % 3 * 2 + 1, padx=5)
+            self.inputs[name] = box
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", pady=8)
+        for text, action in buttons + [("Yenilə", lambda p: None)]:
+            ttk.Button(bar, text=text, command=lambda a=action: self.do(a)).pack(side="left", padx=4)
+        self.table = ttk.Treeview(self, columns=columns, show="headings")
+        for c in columns:
+            self.table.heading(c, text=c)
+            self.table.column(c, width=120)
+        self.table.pack(fill="both", expand=True)
+        self.load()
+
+    def get(self, name):
+        value = self.inputs[name].get().strip()
+        if not value:
+            raise ValueError(f"“{name}” xanasını doldurun.")
+        return value
+
+    def selected(self):
+        if not self.table.selection():
+            raise ValueError("Cədvəldən sətir seçin.")
+        return self.table.item(self.table.selection()[0])["values"][0]
+
+    def load(self):
+        self.table.delete(*self.table.get_children())
+        for row in query(self.sql):
+            self.table.insert("", "end", values=["" if v is None else str(v) for v in row])
+
+    def do(self, action):
+        try:
+            action(self)
+            self.load()
+        except Exception as e:
+            messagebox.showerror("Xəta", str(e))
+
+
+# --- Müştərilər ---
+def add_customer(p):
+    run(("INSERT INTO bank_customers (customer_id, full_name, fin, phone, address) "
+         "VALUES (bank_cust_seq.NEXTVAL, :1, :2, :3, :4)",
+         (p.get("Ad Soyad"), p.get("FİN").upper(), p.get("Telefon"), p.get("Ünvan"))))
+
+
+def update_customer(p):
+    run(("UPDATE bank_customers SET full_name=:1, fin=:2, phone=:3, address=:4 WHERE customer_id=:5",
+         (p.get("Ad Soyad"), p.get("FİN").upper(), p.get("Telefon"), p.get("Ünvan"), p.selected())))
+
+
+def delete_customer(p):
+    cid = p.selected()
+    if messagebox.askyesno("Təsdiq", "Müştəri silinsin?"):
+        run(("DELETE FROM bank_customers WHERE customer_id=:1", (cid,)))
+
+
+# --- Hesablar ---
+def open_account(p):
+    run(("INSERT INTO bank_accounts (account_no, customer_id, acc_type) "
+         "VALUES (bank_acc_seq.NEXTVAL, :1, :2)", (p.get("Müştəri ID"), p.get("Hesab növü"))))
+
+
+def close_account(p):
+    run(("UPDATE bank_accounts SET status='CLOSED' WHERE account_no=:1 AND balance=0",
+         (p.selected(),)))
+
+
+# --- Əməliyyatlar ---
+def operation(kind):
+    def action(p):
+        run(*balance_steps(p.get("Hesab №"), money(p.get("Məbləğ")), kind))
+        messagebox.showinfo("Uğurlu", "Əməliyyat yerinə yetirildi.")
+    return action
+
+
+def transfer(p):
+    src, dst = p.get("Hesab №"), p.get("Alan hesab №")
+    if src == dst:
+        raise ValueError("Hesablar fərqli olmalıdır.")
+    amount = money(p.get("Məbləğ"))
+    run(*balance_steps(src, amount, "Köçürmə (gedən)"),
+        *balance_steps(dst, amount, "Köçürmə (gələn)"))
+    messagebox.showinfo("Uğurlu", "Köçürmə tamamlandı.")
+
+
+def main_screen():
+    root.geometry("950x580")
+    book = ttk.Notebook(root)
+    book.pack(fill="both", expand=True)
+    pages = [
+        Page(book, "Müştərilər", ["Ad Soyad", "FİN", "Telefon", "Ünvan"],
+             ["ID", "Ad Soyad", "FİN", "Telefon", "Ünvan"],
+             "SELECT customer_id, full_name, fin, phone, address FROM bank_customers ORDER BY 1",
+             [("Əlavə et", add_customer), ("Seçiləni dəyiş", update_customer),
+              ("Seçiləni sil", delete_customer)]),
+        Page(book, "Hesablar", ["Müştəri ID", "Hesab növü"],
+             ["Hesab №", "Müştəri", "Növ", "Balans (AZN)", "Status"],
+             "SELECT a.account_no, c.full_name, a.acc_type, TO_CHAR(a.balance,'FM999999999990D00'), "
+             "a.status FROM bank_accounts a JOIN bank_customers c USING (customer_id) ORDER BY 1",
+             [("Hesab aç", open_account), ("Seçiləni bağla", close_account)]),
+        Page(book, "Əməliyyatlar", ["Hesab №", "Məbləğ", "Alan hesab №"],
+             ["ID", "Hesab №", "Əməliyyat", "Məbləğ", "Tarix"],
+             "SELECT tx_id, account_no, tx_type, TO_CHAR(amount,'FM999999999990D00'), "
+             "TO_CHAR(tx_date,'DD.MM.YYYY HH24:MI') FROM bank_transactions ORDER BY 1 DESC",
+             [("Mədaxil", operation("Mədaxil")), ("Çıxarış", operation("Çıxarış")),
+              ("Köçür", transfer)]),
+    ]
+    book.bind("<<NotebookTabChanged>>",
+              lambda e: pages[book.index("current")].do(lambda p: None))
+
+
+def login_screen():
+    frame = ttk.Frame(root, padding=30)
+    frame.pack()
+    ttk.Label(frame, text="Bank Management System", font=("Segoe UI", 16, "bold")).pack(pady=10)
+    ttk.Label(frame, text="İstifadəçi adı").pack()
+    user = ttk.Entry(frame)
+    user.pack()
+    ttk.Label(frame, text="Şifrə").pack()
+    password = ttk.Entry(frame, show="*")
+    password.pack()
+
+    def login(event=None):
+        if query("SELECT 1 FROM bank_users WHERE username=:1 AND pass_hash=:2",
+                 (user.get(), sha(password.get()))):
+            root.unbind("<Return>")
+            frame.destroy()
+            main_screen()
+        else:
+            messagebox.showerror("Xəta", "İstifadəçi adı və ya şifrə yanlışdır.")
+
+    ttk.Button(frame, text="Daxil ol", command=login).pack(pady=12)
+    root.bind("<Return>", login)
+
+
+root = tk.Tk()
+root.title("Bank Management System")
+try:
+    con = oracledb.connect(**DB)
+    if not query("SELECT 1 FROM bank_users"):
+        run(("INSERT INTO bank_users VALUES (:1, :2)", ("admin", sha("admin123"))))
+except Exception as e:
+    messagebox.showerror("Baza xətası", str(e))
+    raise SystemExit(1)
+login_screen()
+root.mainloop()
